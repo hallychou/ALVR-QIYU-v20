@@ -701,7 +701,7 @@ void eventsThread() {
             updateButtons();
 
             double controllerDisplayTimeS =
-                    (double) predictionOffsetNs / 1e9 * 1.0f;
+                    (double) predictionOffsetNs / 1e9 * 0.5f;
 
             if(qiyu_IsControllerInit()) {
                 qiyu_ControllerData left;

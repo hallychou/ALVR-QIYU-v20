@@ -548,17 +548,18 @@ pub extern "C" fn alvr_send_tracking(
 }
 
 /// Sends tracking when controller poses have already been predicted by the caller.
-/// Controller velocities are still forwarded for downstream use.
+/// `target_timestamp_ns` identifies the predicted pose time. Controller velocities are still
+/// forwarded for downstream use.
 #[no_mangle]
 pub extern "C" fn alvr_send_tracking_with_predicted_controllers(
-    poll_timestamp_ns: u64,
+    target_timestamp_ns: u64,
     device_motions: *const AlvrDeviceMotion,
     device_motions_count: u64,
     hand_skeletons: *const *const AlvrPose,
     eye_gazes: *const *const AlvrPose,
 ) {
     alvr_send_tracking_impl(
-        poll_timestamp_ns,
+        target_timestamp_ns,
         device_motions,
         device_motions_count,
         hand_skeletons,

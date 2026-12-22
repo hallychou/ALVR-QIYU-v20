@@ -1079,7 +1079,7 @@ void eventsThread() {
 
             // QIYU does not provide a hand skeleton or eye gaze APIs, pass null.
             alvr_send_tracking_with_predicted_controllers(
-                    trackingTimestampNs, motionVec.data(), motionVec.size(), nullptr, nullptr);
+                    targetTimestampNs, motionVec.data(), motionVec.size(), nullptr, nullptr);
 
             if (trackingLogCounter++ % 600 == 0) {
                 diag("[TRACKING] offset_ns=%llu poll_ns=%llu head=(%.2f,%.2f,%.2f) rot=(%.2f,%.2f,%.2f,%.2f)",

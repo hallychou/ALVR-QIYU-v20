@@ -81,6 +81,39 @@ pub struct ClientCoreContext {
     connection_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
+fn should_predict_tracker_motion(id: u64, controllers_already_predicted: bool) -> bool {
+    !controllers_already_predicted || (id != *HAND_LEFT_ID && id != *HAND_RIGHT_ID)
+}
+
+fn cap_prediction_offset(offset: Duration, maximum: Duration) -> Duration {
+    Duration::min(offset, maximum)
+}
+
+#[cfg(test)]
+mod tracking_prediction_tests {
+    use super::*;
+
+    #[test]
+    fn skips_only_pre_predicted_controller_poses() {
+        assert!(!should_predict_tracker_motion(*HAND_LEFT_ID, true));
+        assert!(!should_predict_tracker_motion(*HAND_RIGHT_ID, true));
+        assert!(should_predict_tracker_motion(*HEAD_ID, true));
+        assert!(should_predict_tracker_motion(*HAND_LEFT_ID, false));
+    }
+
+    #[test]
+    fn caps_prediction_offset_at_configured_maximum() {
+        assert_eq!(
+            cap_prediction_offset(Duration::from_millis(120), Duration::from_millis(100)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            cap_prediction_offset(Duration::from_millis(80), Duration::from_millis(100)),
+            Duration::from_millis(80)
+        );
+    }
+}
+
 impl ClientCoreContext {
     pub fn new(capabilities: ClientCapabilities) -> Self {
         dbg_client_core!("Create");
@@ -238,9 +271,42 @@ impl ClientCoreContext {
     pub fn send_tracking(
         &self,
         poll_timestamp: Duration,
+        device_motions: Vec<(u64, DeviceMotion)>,
+        hand_skeletons: [Option<[Pose; 26]>; 2],
+        face_data: FaceData,
+    ) {
+        self.send_tracking_internal(
+            poll_timestamp,
+            device_motions,
+            hand_skeletons,
+            face_data,
+            false,
+        );
+    }
+
+    pub fn send_tracking_with_predicted_controllers(
+        &self,
+        poll_timestamp: Duration,
+        device_motions: Vec<(u64, DeviceMotion)>,
+        hand_skeletons: [Option<[Pose; 26]>; 2],
+        face_data: FaceData,
+    ) {
+        self.send_tracking_internal(
+            poll_timestamp,
+            device_motions,
+            hand_skeletons,
+            face_data,
+            true,
+        );
+    }
+
+    fn send_tracking_internal(
+        &self,
+        poll_timestamp: Duration,
         mut device_motions: Vec<(u64, DeviceMotion)>,
         hand_skeletons: [Option<[Pose; 26]>; 2],
         face_data: FaceData,
+        controllers_already_predicted: bool,
     ) {
         dbg_client_core!("send_tracking");
 
@@ -277,11 +343,13 @@ impl ClientCoreContext {
                 // tracking rewrite protocol extension.
                 motion.linear_velocity = Vec3::ZERO;
                 motion.angular_velocity = Vec3::ZERO;
-            } else if let Some(stats) = &*self.connection_context.statistics_manager.lock() {
-                let tracker_timestamp = poll_timestamp
-                    + Duration::min(stats.tracker_prediction_offset(), max_prediction);
+            } else if should_predict_tracker_motion(*id, controllers_already_predicted) {
+                if let Some(stats) = &*self.connection_context.statistics_manager.lock() {
+                    let tracker_timestamp = poll_timestamp
+                        + Duration::min(stats.tracker_prediction_offset(), max_prediction);
 
-                *motion = motion.predict(poll_timestamp, tracker_timestamp);
+                    *motion = motion.predict(poll_timestamp, tracker_timestamp);
+                }
             }
         }
 
@@ -335,6 +403,13 @@ impl ClientCoreContext {
         } else {
             Duration::ZERO
         }
+    }
+
+    pub fn get_capped_prediction_offset(&self) -> Duration {
+        cap_prediction_offset(
+            self.get_total_prediction_offset(),
+            *self.connection_context.max_prediction.read(),
+        )
     }
 
     /// The callback should return true if the frame was successfully submitted to the decoder

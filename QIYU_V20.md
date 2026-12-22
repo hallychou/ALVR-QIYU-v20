@@ -18,8 +18,8 @@ QIYU 3 / QIYU Dream 设备没有 OpenXR runtime，只有 VrApi 兼容的 Qiyu Na
 沿用 v19 的路径：
 
 - 继续使用 `alvr/client_core` 的 **C API**（`alvr_client_core.h`）驱动连接、解码；
-- 保留 v19 QIYU 的 `android/` C++/Java 工程（Qiyu SDK 渲染、跟踪、手柄输入、振动手感、
-  手柄轨迹预测），仅把与 client_core 交互的部分改写为 v20 API；
+- 保留 v19 QIYU 的 `android/` C++/Java 工程（Qiyu SDK 渲染、跟踪、手柄输入、振动手感），
+  手柄预测则改为位置/角度解耦的混合自适应框架；与 client_core 交互的部分改写为 v20 API；
 - 流式端（PC Streamer）与官方 v20.14.1 完全协议兼容，直接使用官方发布包即可。
 
 另外一个关键点：官方 v20 C API 的 GL 渲染路径由 wgpu 的 GLES 后端实现，它会**自建一套独立
@@ -46,14 +46,19 @@ C++ 渲染器搬回 client_core。本工程采用同样的做法。
 | `alvr_render_lobby_opengl(eye_inputs, indices)` | `alvr_render_lobby_opengl(AlvrLobbyViewParams[2], background)` | 每眼结构含位姿+FOV |
 | `AlvrDeviceMotion { orientation, position }` | `AlvrDeviceMotion { pose: AlvrPose }` | 位姿嵌套一层 |
 | 无 | `alvr_create_decoder_auto(codec)` | 新增：按服务端协商的设置自动建解码器 |
-| `alvr_get_prediction_offset_ns`（v19 已有） | `alvr_get_prediction_offset_ns`（重新导出） | v20 官方 C API 未导出，已补回 |
+| `alvr_get_prediction_offset_ns`（v19 已有） | `alvr_get_prediction_offset_ns` / `alvr_get_capped_prediction_offset_ns` | 原始延迟与受 `max_prediction_ms` 限制的预测时长 |
+| `alvr_send_tracking(...)` | `alvr_send_tracking_with_predicted_controllers(...)` | QIYU 已自行预测手柄姿态时跳过 client_core 二次外推；速度仍保留 |
 | 无 | `alvr_hud_message` / `alvr_update_hud_message_opengl` | 大厅 HUD 提示信息 |
 
 ## 4. 代码改动清单
 
 ### Rust（`alvr/client_core/`）
 
-- 新增导出 `alvr_get_prediction_offset_ns()`；
+- 新增导出 `alvr_get_prediction_offset_ns()` 和 `alvr_get_capped_prediction_offset_ns()`；
+  后者返回 `min(平均总管线延迟, max_prediction_ms)`，不改变原始延迟接口语义；
+- 新增导出 `alvr_send_tracking_with_predicted_controllers()`：只跳过左右手柄姿态的
+  client_core 二次外推，仍应用速度倍率并传递线速度/角速度；原有
+  `alvr_send_tracking()` 路径和桌面端直接调用保持原行为；
 - 新增导出 `alvr_create_decoder_auto(AlvrCodec)`：从 `alvr_get_settings_json` 缓存的会话设置
   中取出 `force_software_decoder`、`max_buffering_frames`、`buffering_history_weight`、
   `mediacodec_extra_options`（默认含 QTI 低延迟解码选项），与 DecoderConfig 事件里的 codec、
@@ -80,15 +85,22 @@ C++ 渲染器搬回 client_core。本工程采用同样的做法。
 - `AlvrClientCapabilities.foveated_encoding = true`：必须与服务端默认开启的 foveated encoding
   协商一致，否则每次驱动重启后的首连都会因 OpenVR 配置不一致再次触发 SteamVR 重启循环；
   流配置的 `enable_foveation` 跟随协商结果，C++ 渲染器内置 ffr 解压缩 pass；
-- 跟踪按 v20 语义发送 `poll_timestamp`（实际采样时刻），头部位姿仍使用 Qiyu SDK 预测值；
+- 头显预测使用受 `max_prediction_ms` 限制的目标时刻；调用
+  `qiyu_PredictHeadPose` 前扣除前序处理耗时，只预测到目标时刻剩余的时间；
+- 手柄位置与角度独立进行混合自适应预测：位置在静止时强滤波、运动时启用加速度跟踪和外推，
+  制动时迅速缩短预测时长；角度使用四元数平滑与角速度/角加速度积分，高速时提高预测比例，
+  反向制动时收敛预测时长；
+- 手柄的预测时长从目标显示时刻减去控制器数据采样时刻计算。跟踪包携带实际采样时间，
+  并通过 `alvr_send_tracking_with_predicted_controllers` 避免 client_core 再次外推姿态；
+  头显速度保持为零，避免额外重投影；
 - ATW 位姿查找增加兜底：无精确匹配时使用最新的预测位姿，避免 `headPoseState` 退化为零位姿
   导致画面钉死；
 - `CTX.running` / `CTX.streaming` 改为 `std::atomic<bool>`，消除跨线程数据竞争；
 - 增加 `[STREAM]` / `[DECODER]` / `[FRAME]` / `[TRACKING]` 低频 logcat 日志便于排障。
 - Rust 桥接层增加 `[GL]` / `[STREAM-RUST]` 日志（含分辨率与 foveation 参数），这些日志会经
   控制通道上报到服务端 dashboard（需在服务端开启 "Client log report level"）。
-- 保留 v19 已验证的 QIYU 逻辑：Jerk 估计 + 手柄轨迹预测、坐标翻转、振动手感合并、
-  `qiyu_SetFoveation` 硬件注视点、三缓冲、`g_fTrackingOffset` 等；
+- 保留 v19 已验证的 QIYU 坐标翻转、振动手感合并、`qiyu_SetFoveation` 硬件注视点、
+  三缓冲、`g_fTrackingOffset` 等；旧 Jerk 估计和五阶手柄轨迹预测模块不再编入 Android 客户端；
 - 渲染目标级 QCOM foveation 保持关闭（沿用 v19 最后一个提交 "Disable foveated rendering"）。
 
 ### Android 工程
@@ -133,6 +145,9 @@ cargo build --release --no-default-features --target aarch64-linux-android
 cbindgen --output ..\..\..\build\alvr_client_core\alvr_client_core.h
 ```
 
+Rust client_core 库与生成的 C API 头文件必须一起更新；新增或修改 C API 后，先重建库并重新
+生成头文件，再构建 APK。否则可能因预编译库缺少新 API 符号而在 Android 链接阶段失败。
+
 > 需要先 `git submodule update --init openvr`（或手工检出 openvr 到 `openvr/`），
 > `alvr_session` 的 build.rs 依赖 OpenVR 头文件。
 
@@ -176,10 +191,10 @@ APK 使用项目配置的 debug 签名，仅供测试。
 - **真机排障建议**：如遇黑屏/断连，请抓取客户端日志后反馈：
   `adb logcat -c && adb logcat -s "ALVR NATIVE:I" RustStdoutStderr:I AndroidRuntime:E libc:E DEBUG:E *:S`，
   以及服务端 dashboard 的完整会话日志。
-- 手柄轨迹预测系数：v19 由服务端下发 `controller_prediction_multiplier`，v20 已移除该事件
-  字段，当前 C++ 侧固定为 1.0。如需精细调优，可在 `eventsThread()` 中
-  `controllerDisplayTimeS` 处调整。
-- QIYU 无手部骨架/眼动数据，`alvr_send_tracking` 传空；服务端手追踪相关功能不可用。
+- 手柄预测不再使用旧五阶手柄轨迹回归与 jerk 估计模块；当前采用位置/角度分离的混合自适应
+  预测。运动阈值、滤波参数和不同状态的预测比例目前固定在 C++ 实现中。
+- QIYU 无手部骨架/眼动数据，`alvr_send_tracking_with_predicted_controllers` 的骨架和眼动参数传空；
+  服务端手追踪相关功能不可用。
 - `eventsThread` 与渲染线程共享 `CTX.streaming` 标志，沿用 v19 的实现（未加锁）。
   在官方 v19.1.1 QIYU 版本上已长期运行稳定，如需严格化可改为 `std::atomic<bool>`。
 - 硬件注视点渲染（`qiyu_SetFoveation`）当前在服务端开启 foveated encoding 时使用 `FL_High`，

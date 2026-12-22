@@ -8,7 +8,7 @@
 
 - 基于官方 ALVR v20.14.1 的 `client_core` C API；
 - 完整移植 v19.1.1 QIYU 的 C++/Java 客户端（Qiyu Native SDK 渲染、跟踪、手柄输入、
-  振动手感、手柄轨迹预测）；
+  振动手感，手柄预测则改为位置/角度解耦的混合自适应框架）；
 - 流式端（PC Streamer）与官方 v20.14.1 完全协议兼容，直接用官方发布包即可；
 - 内置 Qiyu Native SDK AAR（来源：[QiyuNativeSDK](https://github.com/hallychou/QiyuNativeSDK)）。
 

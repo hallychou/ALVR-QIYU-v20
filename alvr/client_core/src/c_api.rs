@@ -340,6 +340,16 @@ pub extern "C" fn alvr_get_prediction_offset_ns() -> u64 {
     }
 }
 
+/// Returns the estimated total pipeline latency capped by the configured maximum prediction.
+#[no_mangle]
+pub extern "C" fn alvr_get_capped_prediction_offset_ns() -> u64 {
+    if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
+        context.get_capped_prediction_offset().as_nanos() as u64
+    } else {
+        0
+    }
+}
+
 /// Returns true if there was a new event
 #[no_mangle]
 pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
@@ -527,6 +537,44 @@ pub extern "C" fn alvr_send_tracking(
     hand_skeletons: *const *const AlvrPose,
     eye_gazes: *const *const AlvrPose,
 ) {
+    alvr_send_tracking_impl(
+        poll_timestamp_ns,
+        device_motions,
+        device_motions_count,
+        hand_skeletons,
+        eye_gazes,
+        false,
+    );
+}
+
+/// Sends tracking when controller poses have already been predicted by the caller.
+/// Controller velocities are still forwarded for downstream use.
+#[no_mangle]
+pub extern "C" fn alvr_send_tracking_with_predicted_controllers(
+    poll_timestamp_ns: u64,
+    device_motions: *const AlvrDeviceMotion,
+    device_motions_count: u64,
+    hand_skeletons: *const *const AlvrPose,
+    eye_gazes: *const *const AlvrPose,
+) {
+    alvr_send_tracking_impl(
+        poll_timestamp_ns,
+        device_motions,
+        device_motions_count,
+        hand_skeletons,
+        eye_gazes,
+        true,
+    );
+}
+
+fn alvr_send_tracking_impl(
+    poll_timestamp_ns: u64,
+    device_motions: *const AlvrDeviceMotion,
+    device_motions_count: u64,
+    hand_skeletons: *const *const AlvrPose,
+    eye_gazes: *const *const AlvrPose,
+    controllers_already_predicted: bool,
+) {
     let mut raw_motions = vec![AlvrDeviceMotion::default(); device_motions_count as _];
     unsafe {
         ptr::copy_nonoverlapping(
@@ -602,15 +650,21 @@ pub extern "C" fn alvr_send_tracking(
     };
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.send_tracking(
-            Duration::from_nanos(poll_timestamp_ns),
-            device_motions,
-            hand_skeletons,
-            FaceData {
-                eye_gazes,
-                ..Default::default()
-            },
-        );
+        let face_data = FaceData {
+            eye_gazes,
+            ..Default::default()
+        };
+        let poll_timestamp = Duration::from_nanos(poll_timestamp_ns);
+        if controllers_already_predicted {
+            context.send_tracking_with_predicted_controllers(
+                poll_timestamp,
+                device_motions,
+                hand_skeletons,
+                face_data,
+            );
+        } else {
+            context.send_tracking(poll_timestamp, device_motions, hand_skeletons, face_data);
+        }
     }
 }
 

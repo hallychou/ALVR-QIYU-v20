@@ -87,9 +87,12 @@ C++ 渲染器搬回 client_core。本工程采用同样的做法。
   流配置的 `enable_foveation` 跟随协商结果，C++ 渲染器内置 ffr 解压缩 pass；
 - 头显预测使用受 `max_prediction_ms` 限制的目标时刻；调用
   `qiyu_PredictHeadPose` 前扣除前序处理耗时，只预测到目标时刻剩余的时间；
-- 手柄位置与角度独立进行混合自适应预测：位置在静止时强滤波、运动时启用加速度跟踪和外推，
-  制动时迅速缩短预测时长；角度使用四元数平滑与角速度/角加速度积分，高速时提高预测比例，
-  反向制动时收敛预测时长；
+- 手柄位置与角度独立进行混合自适应预测：位置使用共享三轴导数的一欧元滤波器，按速度连续调整
+  滤波与预测权重，并以基于 `dt` 的时间常数更新位置、速度和加速度估计；按速度方向归一化的制动
+  权重会连续缩短预测时长。角度使用随 `dt` 和角速度调整截止频率的四元数低通，并先滤波角速度/
+  角加速度再积分预测；检测到反向角加速度时平滑收敛预测时长。采样间隔超过 100ms 时重置滤波状态，
+  避免断样后的旧状态影响新预测；位置外推偏移最多 25cm、角度外推最多 90°，非有限或无效四元数
+  样本会被拒绝而不发送；
 - 手柄的预测时长从目标显示时刻减去控制器数据采样时刻计算；滤波器仍用实际采样时刻计算
   `dt`。已预测的头显/手柄姿态通过 `alvr_send_tracking_with_predicted_controllers` 按目标显示时刻
   标记，避免帧时间戳落后于姿态；client_core 不再二次外推手柄姿态，但速度仍保留；
@@ -193,15 +196,16 @@ APK 使用项目配置的 debug 签名，仅供测试。
   `adb logcat -c && adb logcat -s "ALVR NATIVE:I" RustStdoutStderr:I AndroidRuntime:E libc:E DEBUG:E *:S`，
   以及服务端 dashboard 的完整会话日志。
 - 手柄预测不再使用旧五阶手柄轨迹回归与 jerk 估计模块；当前采用位置/角度分离的混合自适应
-  预测。运动阈值、滤波参数和不同状态的预测比例目前固定在 C++ 实现中。
+  预测。运动阈值、滤波参数和不同状态的预测比例目前固定在 C++ 实现中；滤波更新会适配采样 `dt`，
+  采样中断超过 100ms 时重新初始化状态。低频 `[TRACKING]` 日志包含控制器数据读取耗时和预测时域；
+  QIYU `qiyu_ControllerData` 没有源样本时间戳，因此无法仅凭客户端查询时刻判断 SDK 内部缓存数据的
+  实际年龄；读取耗时是诊断指标，不等同于传感器数据年龄。
 - QIYU 无手部骨架/眼动数据，`alvr_send_tracking_with_predicted_controllers` 的骨架和眼动参数传空；
   服务端手追踪相关功能不可用。
 - `eventsThread` 与渲染线程共享 `CTX.streaming` 标志，沿用 v19 的实现（未加锁）。
   在官方 v19.1.1 QIYU 版本上已长期运行稳定，如需严格化可改为 `std::atomic<bool>`。
 - 硬件注视点渲染（`qiyu_SetFoveation`）当前在服务端开启 foveated encoding 时使用 `FL_High`，
   否则 `FL_None`。
-- 色彩：v20 服务端编码前做 gamma 2.2 变换，客户端 C++ 渲染器启用 sRGB EOTF 反向校正
-  （`enable_srgb_correction=true`），否则画面发白。
 - 触觉：v20 服务端用设备路径（`/user/hand/{left,right}`）标识触觉目标，客户端按
   `RIGHT_HAND_ID` 区分左右手柄。
 - 有线串流：v20 通过服务端 adb 发现设备。本 fork 包名为 `alvr.client.quest(.nightly)`，

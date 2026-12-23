@@ -165,32 +165,47 @@ const GLenum SWAPCHAIN_FORMAT = GL_RGBA8;
 
 static float g_fTrackingOffset = 0.f;//FIXME!
 
-struct OneEuroScalar {
-    float value = 0.f;
-    float derivative = 0.f;
+struct OneEuroVector3 {
+    float value[3] = {};
+    float derivative[3] = {};
     bool initialized = false;
 
-    float filter(float sample, float dt, float minCutoff, float beta) {
+    void filter(
+            const float sample[3],
+            float dt,
+            float minCutoff,
+            float beta,
+            float filtered[3]) {
         if (!initialized) {
             initialized = true;
-            value = sample;
-            derivative = 0.f;
-            return value;
+            for (int i = 0; i < 3; ++i) {
+                value[i] = sample[i];
+                derivative[i] = 0.f;
+                filtered[i] = sample[i];
+            }
+            return;
         }
 
         dt = std::max(1.f / 1000.f, std::min(dt, 0.1f));
-        float dx = (sample - value) / dt;
         constexpr float pi = 3.14159265358979323846f;
         float derivativeCutoff = 1.f;
         float alphaDerivative = (2.f * pi * derivativeCutoff * dt)
                 / (2.f * pi * derivativeCutoff * dt + 1.f);
-        derivative = alphaDerivative * dx + (1.f - alphaDerivative) * derivative;
-
-        float cutoff = minCutoff + beta * std::abs(derivative);
+        for (int i = 0; i < 3; ++i) {
+            float dx = (sample[i] - value[i]) / dt;
+            derivative[i] = alphaDerivative * dx + (1.f - alphaDerivative) * derivative[i];
+        }
+        float derivativeSpeed = std::sqrt(
+                derivative[0] * derivative[0]
+                + derivative[1] * derivative[1]
+                + derivative[2] * derivative[2]);
+        float cutoff = minCutoff + beta * derivativeSpeed;
         float alpha = (2.f * pi * cutoff * dt)
                 / (2.f * pi * cutoff * dt + 1.f);
-        value = alpha * sample + (1.f - alpha) * value;
-        return value;
+        for (int i = 0; i < 3; ++i) {
+            value[i] = alpha * sample[i] + (1.f - alpha) * value[i];
+            filtered[i] = value[i];
+        }
     }
 };
 
@@ -202,7 +217,7 @@ struct QuaternionValue {
 };
 
 struct PositionChannelState {
-    OneEuroScalar axis[3];
+    OneEuroVector3 filter;
     float estimatedPosition[3] = {};
     float estimatedVelocity[3] = {};
     float estimatedAcceleration[3] = {};
@@ -213,7 +228,10 @@ struct PositionChannelState {
 
 struct OrientationChannelState {
     QuaternionValue filtered;
-    double lastTimeSeconds = 0.;
+    float filteredAngularVelocity[3] = {};
+    float filteredAngularAcceleration[3] = {};
+    float filteredBrakingWeight = 0.f;
+    bool kinematicsInitialized = false;
     bool initialized = false;
 };
 
@@ -233,6 +251,16 @@ static float vectorDot(float ax, float ay, float az, float bx, float by, float b
 
 static float vectorLength(float x, float y, float z) {
     return std::sqrt(x * x + y * y + z * z);
+}
+
+static float lowPassAlpha(float dt, float cutoffHz) {
+    constexpr float pi = 3.14159265358979323846f;
+    float scaledCutoff = 2.f * pi * cutoffHz * dt;
+    return scaledCutoff / (1.f + scaledCutoff);
+}
+
+static float responseAlpha(float dt, float timeConstant) {
+    return 1.f - std::exp(-dt / timeConstant);
 }
 
 static float smoothRange(float value, float start, float end, float startValue, float endValue) {
@@ -317,14 +345,15 @@ static QuaternionValue predictQuaternion(
     float velocityX = angularVelocityX + 0.5f * angularAccelerationX * predictionSeconds;
     float velocityY = angularVelocityY + 0.5f * angularAccelerationY * predictionSeconds;
     float velocityZ = angularVelocityZ + 0.5f * angularAccelerationZ * predictionSeconds;
-    float angle = vectorLength(velocityX, velocityY, velocityZ) * predictionSeconds;
+    float angularSpeed = vectorLength(velocityX, velocityY, velocityZ);
+    float angle = std::min(angularSpeed * predictionSeconds, 1.57079632679f);
     if (angle < 1e-7f) {
         return normalizeQuaternion(rotation);
     }
 
-    float normalizedX = velocityX / vectorLength(velocityX, velocityY, velocityZ);
-    float normalizedY = velocityY / vectorLength(velocityX, velocityY, velocityZ);
-    float normalizedZ = velocityZ / vectorLength(velocityX, velocityY, velocityZ);
+    float normalizedX = velocityX / angularSpeed;
+    float normalizedY = velocityY / angularSpeed;
+    float normalizedZ = velocityZ / angularSpeed;
     float halfAngle = 0.5f * angle;
     float sinHalfAngle = std::sin(halfAngle);
     QuaternionValue delta = {
@@ -416,10 +445,47 @@ static bool hybridControllerPrediction(
         double basePredictionSeconds,
         double sampleTimeSeconds,
         HybridPredictionResult& result) {
+    float rotationLengthSquared = controller.rotation.x * controller.rotation.x
+            + controller.rotation.y * controller.rotation.y
+            + controller.rotation.z * controller.rotation.z
+            + controller.rotation.w * controller.rotation.w;
+    bool finiteSample = std::isfinite(controller.position.x)
+            && std::isfinite(controller.position.y)
+            && std::isfinite(controller.position.z)
+            && std::isfinite(controller.velocity.x)
+            && std::isfinite(controller.velocity.y)
+            && std::isfinite(controller.velocity.z)
+            && std::isfinite(controller.acceleration.x)
+            && std::isfinite(controller.acceleration.y)
+            && std::isfinite(controller.acceleration.z)
+            && std::isfinite(controller.angVelocity.x)
+            && std::isfinite(controller.angVelocity.y)
+            && std::isfinite(controller.angVelocity.z)
+            && std::isfinite(controller.angAcceleration.x)
+            && std::isfinite(controller.angAcceleration.y)
+            && std::isfinite(controller.angAcceleration.z)
+            && std::isfinite(rotationLengthSquared)
+            && rotationLengthSquared > 1e-12f;
+    if (!finiteSample) {
+        state = {};
+        static uint32_t invalidSampleCount = 0;
+        if (invalidSampleCount++ % 120 == 0) {
+            error("[TRACKING] rejected invalid controller pose/kinematics sample");
+        }
+        return false;
+    }
+
+    if (state.position.initialized
+            && sampleTimeSeconds - state.position.lastTimeSeconds > 0.1) {
+        state = {};
+    }
+
     float dt = state.position.initialized
             ? static_cast<float>(sampleTimeSeconds - state.position.lastTimeSeconds)
             : 1.f / 72.f;
     dt = std::max(1.f / 1000.f, std::min(dt, 0.1f));
+    float predictionHorizon = std::max(
+            0.f, std::min(static_cast<float>(basePredictionSeconds), 0.2f));
 
     float rawPosition[3] = {controller.position.x, controller.position.y, controller.position.z};
     float rawVelocity[3] = {controller.velocity.x, controller.velocity.y, controller.velocity.z};
@@ -432,71 +498,130 @@ static bool hybridControllerPrediction(
     float linearBrakingDot = vectorDot(
             rawVelocity[0], rawVelocity[1], rawVelocity[2],
             rawAcceleration[0], rawAcceleration[1], rawAcceleration[2]);
-    bool linearBraking = linearSpeed > 0.05f && linearBrakingDot < -0.08f;
+    float linearDeceleration = linearSpeed > 0.05f
+            ? std::max(0.f, -linearBrakingDot / linearSpeed)
+            : 0.f;
+    float linearBrakingWeight = smoothRange(linearDeceleration, 0.5f, 3.f, 0.f, 1.f);
 
-    float angularSpeed = vectorLength(
+    float rawAngularSpeed = vectorLength(
             controller.angVelocity.x,
             controller.angVelocity.y,
             controller.angVelocity.z);
+    float rawAngularVelocity[3] = {
+            controller.angVelocity.x,
+            controller.angVelocity.y,
+            controller.angVelocity.z};
+    float rawAngularAcceleration[3] = {
+            controller.angAcceleration.x,
+            controller.angAcceleration.y,
+            controller.angAcceleration.z};
+    if (!state.orientation.kinematicsInitialized) {
+        for (int i = 0; i < 3; ++i) {
+            state.orientation.filteredAngularVelocity[i] = rawAngularVelocity[i];
+            state.orientation.filteredAngularAcceleration[i] = rawAngularAcceleration[i];
+        }
+        state.orientation.kinematicsInitialized = true;
+    } else {
+        float velocityCutoff = smoothRange(rawAngularSpeed, 0.15f, 1.5f, 18.f, 32.f);
+        if (rawAngularSpeed > 1.5f) {
+            velocityCutoff = smoothRange(rawAngularSpeed, 1.5f, 3.5f, 32.f, 70.f);
+        }
+        float velocityAlpha = lowPassAlpha(dt, velocityCutoff);
+        float accelerationAlpha = lowPassAlpha(dt, 10.f);
+        for (int i = 0; i < 3; ++i) {
+            state.orientation.filteredAngularVelocity[i] += velocityAlpha
+                    * (rawAngularVelocity[i] - state.orientation.filteredAngularVelocity[i]);
+            state.orientation.filteredAngularAcceleration[i] += accelerationAlpha
+                    * (rawAngularAcceleration[i]
+                            - state.orientation.filteredAngularAcceleration[i]);
+        }
+    }
+
+    float angularSpeed = vectorLength(
+            state.orientation.filteredAngularVelocity[0],
+            state.orientation.filteredAngularVelocity[1],
+            state.orientation.filteredAngularVelocity[2]);
     float angularBrakingDot = vectorDot(
-            controller.angVelocity.x, controller.angVelocity.y, controller.angVelocity.z,
-            controller.angAcceleration.x, controller.angAcceleration.y, controller.angAcceleration.z);
-    float brakingWeight = smoothRange(-angularBrakingDot, 0.12f, 1.f, 0.f, 1.f);
+            state.orientation.filteredAngularVelocity[0],
+            state.orientation.filteredAngularVelocity[1],
+            state.orientation.filteredAngularVelocity[2],
+            state.orientation.filteredAngularAcceleration[0],
+            state.orientation.filteredAngularAcceleration[1],
+            state.orientation.filteredAngularAcceleration[2]);
+    float angularDeceleration = angularSpeed > 0.15f
+            ? std::max(0.f, -angularBrakingDot / angularSpeed)
+            : 0.f;
+    float rawAngularBrakingWeight = smoothRange(angularDeceleration, 0.5f, 4.f, 0.f, 1.f);
+    float brakingWeightAlpha = responseAlpha(dt, 0.025f);
+    state.orientation.filteredBrakingWeight += brakingWeightAlpha
+            * (rawAngularBrakingWeight - state.orientation.filteredBrakingWeight);
+    float angularBrakingWeight = state.orientation.filteredBrakingWeight;
 
-    float positionCutoff;
-    float positionTimeRatio;
-    if (linearSpeed < 0.08f) {
-        positionCutoff = 0.8f;
-        positionTimeRatio = 0.04f;
-    } else if (linearSpeed < 0.35f) {
-        positionCutoff = 3.5f;
-        positionTimeRatio = 0.58f;
-    } else {
-        positionCutoff = 7.5f;
-        positionTimeRatio = 0.72f;
+    float positionCutoff = smoothRange(linearSpeed, 0.08f, 0.35f, 0.8f, 3.5f);
+    float positionTimeRatio = smoothRange(linearSpeed, 0.08f, 0.35f, 0.04f, 0.58f);
+    if (linearSpeed > 0.35f) {
+        positionCutoff = smoothRange(linearSpeed, 0.35f, 1.f, 3.5f, 7.5f);
+        positionTimeRatio = smoothRange(linearSpeed, 0.35f, 1.f, 0.58f, 0.72f);
     }
 
-    float positionPredictionSeconds = static_cast<float>(basePredictionSeconds) * positionTimeRatio;
-    if (linearBraking) {
-        positionPredictionSeconds *= 0.18f;
-    } else {
-        positionPredictionSeconds *= 1.f - 0.38f * brakingWeight;
-    }
+    float positionPredictionSeconds = predictionHorizon * positionTimeRatio
+            * (1.f - 0.82f * linearBrakingWeight)
+            * (1.f - 0.38f * angularBrakingWeight);
+    float filteredPosition[3];
+    state.position.filter.filter(
+            rawPosition,
+            dt,
+            positionCutoff,
+            smoothRange(linearSpeed, 0.08f, 0.35f, 0.025f, 0.18f),
+            filteredPosition);
 
+    float positionGain = responseAlpha(dt, 0.011f);
+    float velocityGain = responseAlpha(dt, 0.023f);
+    float accelerationGain = responseAlpha(dt, 0.021f);
     for (int i = 0; i < 3; ++i) {
-        float filteredPosition = state.position.axis[i].filter(
-                rawPosition[i], dt, positionCutoff,
-                linearSpeed < 0.08f ? 0.025f : 0.18f);
-
-        float trackPosition;
         if (!state.position.ekfInitialized) {
             state.position.estimatedPosition[i] = rawPosition[i];
             state.position.estimatedVelocity[i] = rawVelocity[i];
             state.position.estimatedAcceleration[i] = rawAcceleration[i];
-        }
-        if (linearSpeed < 0.08f) {
-            trackPosition = filteredPosition;
         } else {
-            if (state.position.ekfInitialized) {
-                state.position.estimatedPosition[i] +=
-                        state.position.estimatedVelocity[i] * dt
-                        + 0.5f * state.position.estimatedAcceleration[i] * dt * dt;
-                state.position.estimatedVelocity[i] +=
-                        state.position.estimatedAcceleration[i] * dt;
-                state.position.estimatedPosition[i] +=
-                        0.35f * (filteredPosition - state.position.estimatedPosition[i]);
-                state.position.estimatedVelocity[i] +=
-                        0.18f * (rawVelocity[i] - state.position.estimatedVelocity[i]);
-                state.position.estimatedAcceleration[i] +=
-                        0.20f * (rawAcceleration[i] - state.position.estimatedAcceleration[i]);
-            }
-            trackPosition = state.position.estimatedPosition[i];
+            state.position.estimatedPosition[i] +=
+                    state.position.estimatedVelocity[i] * dt
+                    + 0.5f * state.position.estimatedAcceleration[i] * dt * dt;
+            state.position.estimatedVelocity[i] +=
+                    state.position.estimatedAcceleration[i] * dt;
+            state.position.estimatedPosition[i] += positionGain
+                    * (filteredPosition[i] - state.position.estimatedPosition[i]);
+            state.position.estimatedVelocity[i] += velocityGain
+                    * (rawVelocity[i] - state.position.estimatedVelocity[i]);
+            state.position.estimatedAcceleration[i] += accelerationGain
+                    * (rawAcceleration[i] - state.position.estimatedAcceleration[i]);
         }
 
-        result.position[i] = trackPosition
-                + state.position.estimatedVelocity[i] * positionPredictionSeconds
+        float trackPosition = linearSpeed < 0.08f
+                ? filteredPosition[i]
+                : state.position.estimatedPosition[i];
+        float predictedOffset = state.position.estimatedVelocity[i] * positionPredictionSeconds
                 + 0.5f * state.position.estimatedAcceleration[i]
                         * positionPredictionSeconds * positionPredictionSeconds;
+        result.position[i] = trackPosition + predictedOffset;
+    }
+    float positionPredictionOffset = vectorLength(
+            result.position[0] - (linearSpeed < 0.08f
+                    ? filteredPosition[0] : state.position.estimatedPosition[0]),
+            result.position[1] - (linearSpeed < 0.08f
+                    ? filteredPosition[1] : state.position.estimatedPosition[1]),
+            result.position[2] - (linearSpeed < 0.08f
+                    ? filteredPosition[2] : state.position.estimatedPosition[2]));
+    constexpr float kMaxPositionPredictionMeters = 0.25f;
+    if (positionPredictionOffset > kMaxPositionPredictionMeters) {
+        float scale = kMaxPositionPredictionMeters / positionPredictionOffset;
+        for (int i = 0; i < 3; ++i) {
+            float trackPosition = linearSpeed < 0.08f
+                    ? filteredPosition[i]
+                    : state.position.estimatedPosition[i];
+            result.position[i] = trackPosition
+                    + (result.position[i] - trackPosition) * scale;
+        }
     }
     state.position.ekfInitialized = true;
 
@@ -506,44 +631,44 @@ static bool hybridControllerPrediction(
             controller.rotation.z,
             controller.rotation.w});
 
-    float rotationAmount;
+    bool orientationWasInitialized = state.orientation.initialized;
     float rotationTimeRatio;
-    if (!state.orientation.initialized) {
+    if (!orientationWasInitialized) {
         state.orientation.filtered = rawRotation;
         state.orientation.initialized = true;
-        rotationAmount = 1.f;
         rotationTimeRatio = 0.4f;
     } else {
-        rotationAmount = smoothRange(angularSpeed, 0.15f, 1.5f, 0.30f, 0.65f);
         rotationTimeRatio = smoothRange(angularSpeed, 0.15f, 1.5f, 0.40f, 0.70f);
         if (angularSpeed > 1.5f) {
-            rotationAmount = smoothRange(angularSpeed, 1.5f, 3.5f, 0.65f, 0.92f);
             rotationTimeRatio = smoothRange(angularSpeed, 1.5f, 3.5f, 0.70f, 0.90f);
         }
     }
 
-    rotationAmount *= 1.f - 0.5f * brakingWeight;
-    rotationTimeRatio *= 1.f - 0.45f * brakingWeight;
-
+    float rotationCutoff = smoothRange(angularSpeed, 0.15f, 1.5f, 10.f, 30.f);
+    if (angularSpeed > 1.5f) {
+        rotationCutoff = smoothRange(angularSpeed, 1.5f, 3.5f, 30.f, 75.f);
+    }
+    float rotationAmount = orientationWasInitialized
+            ? lowPassAlpha(dt, rotationCutoff)
+            : 1.f;
     state.orientation.filtered = slerpQuaternion(
             state.orientation.filtered, rawRotation, rotationAmount);
 
     float orientationPredictionSeconds =
-            static_cast<float>(basePredictionSeconds) * rotationTimeRatio;
+            predictionHorizon * rotationTimeRatio * (1.f - 0.45f * angularBrakingWeight);
     result.orientation = predictQuaternion(
             state.orientation.filtered,
-            controller.angVelocity.x,
-            controller.angVelocity.y,
-            controller.angVelocity.z,
-            controller.angAcceleration.x,
-            controller.angAcceleration.y,
-            controller.angAcceleration.z,
+            state.orientation.filteredAngularVelocity[0],
+            state.orientation.filteredAngularVelocity[1],
+            state.orientation.filteredAngularVelocity[2],
+            state.orientation.filteredAngularAcceleration[0],
+            state.orientation.filteredAngularAcceleration[1],
+            state.orientation.filteredAngularAcceleration[2],
             orientationPredictionSeconds);
 
     state.position.initialized = true;
-    state.orientation.lastTimeSeconds = sampleTimeSeconds;
     state.position.lastTimeSeconds = sampleTimeSeconds;
-    return brakingWeight > 0.f;
+    return true;
 }
 
 static const char *EglErrorString(const EGLint err) {
@@ -1007,16 +1132,22 @@ void eventsThread() {
             updateButtons();
 
             uint64_t trackingTimestampNs = pollTimestampNs;
+            uint64_t controllerReadDurationNs = 0;
+            uint64_t controllerPredictionHorizonNs = 0;
 
             if(qiyu_IsControllerInit()) {
                 qiyu_ControllerData left;
                 qiyu_ControllerData right;
 
+                uint64_t controllerReadStartNs = getTimestampNs();
                 qiyu_GetControllerData(&left, &right);
                 trackingTimestampNs = getTimestampNs();
+                controllerReadDurationNs = trackingTimestampNs - controllerReadStartNs;
                 double controllerDisplayTimeS = targetTimestampNs > trackingTimestampNs
                         ? static_cast<double>(targetTimestampNs - trackingTimestampNs) / 1e9
                         : 0.0;
+                controllerPredictionHorizonNs = static_cast<uint64_t>(
+                        controllerDisplayTimeS * 1e9);
 
                 // From left-handed to right-handed
                 left.velocity.z = -left.velocity.z;
@@ -1030,50 +1161,52 @@ void eventsThread() {
 
                 if (left.isConnect) {
                     HybridPredictionResult leftPrediction = {};
-                    hybridControllerPrediction(
+                    if (hybridControllerPrediction(
                             CTX.controllerPrediction[0],
                             left,
                             controllerDisplayTimeS,
                             static_cast<double>(trackingTimestampNs) / 1e9,
-                            leftPrediction);
+                            leftPrediction)) {
 
-                    AlvrDeviceMotion motion = {};
-                    motion.device_id = LEFT_HAND_ID;
-                    motion.pose.orientation.x = leftPrediction.orientation.x;
-                    motion.pose.orientation.y = leftPrediction.orientation.y;
-                    motion.pose.orientation.z = leftPrediction.orientation.z;
-                    motion.pose.orientation.w = leftPrediction.orientation.w;
-                    memcpy(motion.pose.position, leftPrediction.position, 4 * 3);
-                    memcpy(motion.linear_velocity, &left.velocity, 4 * 3);
-                    memcpy(motion.angular_velocity, &left.angVelocity, 4 * 3);
-                    motion.pose.position[1] -= g_fTrackingOffset;
+                        AlvrDeviceMotion motion = {};
+                        motion.device_id = LEFT_HAND_ID;
+                        motion.pose.orientation.x = leftPrediction.orientation.x;
+                        motion.pose.orientation.y = leftPrediction.orientation.y;
+                        motion.pose.orientation.z = leftPrediction.orientation.z;
+                        motion.pose.orientation.w = leftPrediction.orientation.w;
+                        memcpy(motion.pose.position, leftPrediction.position, 4 * 3);
+                        memcpy(motion.linear_velocity, &left.velocity, 4 * 3);
+                        memcpy(motion.angular_velocity, &left.angVelocity, 4 * 3);
+                        motion.pose.position[1] -= g_fTrackingOffset;
 
-                    motionVec.push_back(motion);
+                        motionVec.push_back(motion);
+                    }
                 } else {
                     CTX.controllerPrediction[0] = {};
                 }
 
                 if (right.isConnect) {
                     HybridPredictionResult rightPrediction = {};
-                    hybridControllerPrediction(
+                    if (hybridControllerPrediction(
                             CTX.controllerPrediction[1],
                             right,
                             controllerDisplayTimeS,
                             static_cast<double>(trackingTimestampNs) / 1e9,
-                            rightPrediction);
+                            rightPrediction)) {
 
-                    AlvrDeviceMotion motion = {};
-                    motion.device_id = RIGHT_HAND_ID;
-                    motion.pose.orientation.x = rightPrediction.orientation.x;
-                    motion.pose.orientation.y = rightPrediction.orientation.y;
-                    motion.pose.orientation.z = rightPrediction.orientation.z;
-                    motion.pose.orientation.w = rightPrediction.orientation.w;
-                    memcpy(motion.pose.position, rightPrediction.position, 4 * 3);
-                    memcpy(motion.linear_velocity, &right.velocity, 4 * 3);
-                    memcpy(motion.angular_velocity, &right.angVelocity, 4 * 3);
-                    motion.pose.position[1] -= g_fTrackingOffset;
+                        AlvrDeviceMotion motion = {};
+                        motion.device_id = RIGHT_HAND_ID;
+                        motion.pose.orientation.x = rightPrediction.orientation.x;
+                        motion.pose.orientation.y = rightPrediction.orientation.y;
+                        motion.pose.orientation.z = rightPrediction.orientation.z;
+                        motion.pose.orientation.w = rightPrediction.orientation.w;
+                        memcpy(motion.pose.position, rightPrediction.position, 4 * 3);
+                        memcpy(motion.linear_velocity, &right.velocity, 4 * 3);
+                        memcpy(motion.angular_velocity, &right.angVelocity, 4 * 3);
+                        motion.pose.position[1] -= g_fTrackingOffset;
 
-                    motionVec.push_back(motion);
+                        motionVec.push_back(motion);
+                    }
                 } else {
                     CTX.controllerPrediction[1] = {};
                 }
@@ -1084,9 +1217,12 @@ void eventsThread() {
                     targetTimestampNs, motionVec.data(), motionVec.size(), nullptr, nullptr);
 
             if (trackingLogCounter++ % 600 == 0) {
-                diag("[TRACKING] offset_ns=%llu poll_ns=%llu head=(%.2f,%.2f,%.2f) rot=(%.2f,%.2f,%.2f,%.2f)",
+                diag("[TRACKING] offset_ns=%llu poll_ns=%llu controller_read_us=%llu "
+                     "controller_horizon_us=%llu head=(%.2f,%.2f,%.2f) rot=(%.2f,%.2f,%.2f,%.2f)",
                      (unsigned long long) predictionOffsetNs,
                      (unsigned long long) pollTimestampNs,
+                     (unsigned long long) (controllerReadDurationNs / 1000),
+                     (unsigned long long) (controllerPredictionHorizonNs / 1000),
                      headMotion.pose.position[0], headMotion.pose.position[1],
                      headMotion.pose.position[2], headMotion.pose.orientation.x,
                      headMotion.pose.orientation.y, headMotion.pose.orientation.z,

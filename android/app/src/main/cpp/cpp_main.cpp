@@ -235,6 +235,12 @@ static float vectorLength(float x, float y, float z) {
     return std::sqrt(x * x + y * y + z * z);
 }
 
+static float smoothRange(float value, float start, float end, float startValue, float endValue) {
+    float t = std::max(0.f, std::min((value - start) / (end - start), 1.f));
+    t = t * t * (3.f - 2.f * t);
+    return startValue + (endValue - startValue) * t;
+}
+
 static QuaternionValue normalizeQuaternion(QuaternionValue quaternion) {
     float length = std::sqrt(
             quaternion.x * quaternion.x + quaternion.y * quaternion.y
@@ -435,7 +441,7 @@ static bool hybridControllerPrediction(
     float angularBrakingDot = vectorDot(
             controller.angVelocity.x, controller.angVelocity.y, controller.angVelocity.z,
             controller.angAcceleration.x, controller.angAcceleration.y, controller.angAcceleration.z);
-    bool angularBraking = angularSpeed > 0.15f && angularBrakingDot < -0.12f;
+    float brakingWeight = smoothRange(-angularBrakingDot, 0.12f, 1.f, 0.f, 1.f);
 
     float positionCutoff;
     float positionTimeRatio;
@@ -453,8 +459,8 @@ static bool hybridControllerPrediction(
     float positionPredictionSeconds = static_cast<float>(basePredictionSeconds) * positionTimeRatio;
     if (linearBraking) {
         positionPredictionSeconds *= 0.18f;
-    } else if (angularBraking) {
-        positionPredictionSeconds *= 0.62f;
+    } else {
+        positionPredictionSeconds *= 1.f - 0.38f * brakingWeight;
     }
 
     for (int i = 0; i < 3; ++i) {
@@ -507,21 +513,17 @@ static bool hybridControllerPrediction(
         state.orientation.initialized = true;
         rotationAmount = 1.f;
         rotationTimeRatio = 0.4f;
-    } else if (angularSpeed < 0.15f) {
-        rotationAmount = 0.30f;
-        rotationTimeRatio = 0.40f;
-    } else if (angularSpeed < 1.5f) {
-        rotationAmount = 0.65f;
-        rotationTimeRatio = 0.70f;
     } else {
-        rotationAmount = 0.92f;
-        rotationTimeRatio = 0.90f;
+        rotationAmount = smoothRange(angularSpeed, 0.15f, 1.5f, 0.30f, 0.65f);
+        rotationTimeRatio = smoothRange(angularSpeed, 0.15f, 1.5f, 0.40f, 0.70f);
+        if (angularSpeed > 1.5f) {
+            rotationAmount = smoothRange(angularSpeed, 1.5f, 3.5f, 0.65f, 0.92f);
+            rotationTimeRatio = smoothRange(angularSpeed, 1.5f, 3.5f, 0.70f, 0.90f);
+        }
     }
 
-    if (angularBraking) {
-        rotationTimeRatio *= 0.55f;
-        rotationAmount = std::min(rotationAmount, 0.45f);
-    }
+    rotationAmount *= 1.f - 0.5f * brakingWeight;
+    rotationTimeRatio *= 1.f - 0.45f * brakingWeight;
 
     state.orientation.filtered = slerpQuaternion(
             state.orientation.filtered, rawRotation, rotationAmount);
@@ -541,7 +543,7 @@ static bool hybridControllerPrediction(
     state.position.initialized = true;
     state.orientation.lastTimeSeconds = sampleTimeSeconds;
     state.position.lastTimeSeconds = sampleTimeSeconds;
-    return angularBraking;
+    return brakingWeight > 0.f;
 }
 
 static const char *EglErrorString(const EGLint err) {
